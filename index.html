@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Blind Assistant: Live Directions + Camera</title>
+
+  <!-- ✅ TensorFlow for Object Detection -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+
+  <!-- ✅ Leaflet for Map -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+
+  <style>
+    body { margin: 0; font-family: Arial, sans-serif; background: #111; color: #fff; text-align: center; }
+    #container { display: flex; flex-wrap: wrap; justify-content: space-around; margin-top: 10px; }
+    video, canvas, #map { border: 2px solid #444; border-radius: 10px; margin: 10px; }
+    video, canvas { width: 420px; height: 320px; }
+    #map { width: 420px; height: 320px; }
+    #address { margin: 10px; padding: 8px; width: 300px; }
+    button { padding: 10px; font-size: 16px; margin: 5px; }
+  </style>
+</head>
+<body>
+  <h1>🎥 Object Detection + 🗺 Voice Navigation</h1>
+  
+  <!-- ✅ Destination Input -->
+  <input type="text" id="address" placeholder="Enter destination..." />
+  <button onclick="findRoute()">📍 Start Navigation</button>
+  <button onclick="simulateWalk()">🚶 Simulate Walking (Test Mode)</button>
+
+  <div id="container">
+    <div>
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="canvas"></canvas>
+    </div>
+    <div><div id="map"></div></div>
+  </div>
+
+<script>
+/* ✅ Yahan apni OpenRouteService API key paste karo */
+const API_KEY = "eyJvcmciOiI1YjNjZTM1OTc4NTExMTAwMDFjZjYyNDgiLCJpZCI6Ijg1NTdhYTU0OGE4YjRkYzY5MGIyMGM4ZjRiMDczOGEwIiwiaCI6Im11cm11cjY0In0=";
+
+let steps = [];
+let currentStepIndex = 0;
+let userLat, userLon;
+
+// ✅ Voice function
+function speak(text) {
+  const msg = new SpeechSynthesisUtterance(text);
+  msg.lang = 'hi-IN';
+  speechSynthesis.speak(msg);
+}
+
+// ✅ Camera + Object Detection
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+  video.srcObject = stream;
+  video.onloadedmetadata = () => {
+    video.play();
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+  };
+}
+
+async function loadObjectDetection() {
+  const model = await cocoSsd.load();
+  speak("Camera shuru ho gaya. Objects identify kiye ja rahe hain.");
+
+  setInterval(async () => {
+    const predictions = await model.detect(video);
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(video, 0, 0);
+
+    predictions.forEach(pred => {
+      if (pred.score > 0.7) {
+        ctx.strokeStyle = "lime";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(pred.bbox[0], pred.bbox[1], pred.bbox[2], pred.bbox[3]);
+        ctx.fillStyle = "yellow";
+        ctx.font = "16px Arial";
+        ctx.fillText(pred.class, pred.bbox[0], pred.bbox[1] > 20 ? pred.bbox[1] - 5 : 10);
+        speak(pred.class);
+      }
+    });
+  }, 4000);
+}
+
+// ✅ Map Setup
+let map = L.map('map').setView([28.6139, 77.2090], 13); 
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap' }).addTo(map);
+let routeLine;
+
+// ✅ Function to calculate distance (Haversine)
+function getDistance(lat1, lon1, lat2, lon2) {
+  let R = 6371000;
+  let dLat = (lat2 - lat1) * Math.PI/180;
+  let dLon = (lon2 - lon1) * Math.PI/180;
+  let a = Math.sin(dLat/2) * Math.sin(dLat/2) +
+          Math.cos(lat1 * Math.PI/180) * Math.cos(lat2 * Math.PI/180) *
+          Math.sin(dLon/2) * Math.sin(dLon/2);
+  let c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  return R * c;
+}
+
+// ✅ Real-time GPS tracking
+navigator.geolocation.watchPosition(pos => {
+  userLat = pos.coords.latitude;
+  userLon = pos.coords.longitude;
+  checkStepProgress();
+});
+
+// ✅ Check if user is near next step
+function checkStepProgress() {
+  if (steps.length > 0 && currentStepIndex < steps.length) {
+    let step = steps[currentStepIndex];
+    if (!step.way_points) return;
+
+    // way_points → index [0] is [lon, lat]
+    let [lon, lat] = step.way_points[0];
+    let distance = getDistance(userLat, userLon, lat, lon);
+
+    if (distance < 20) {  // 20m ke andar pohche
+      speak(step.instruction);
+      currentStepIndex++;
+    }
+  }
+}
+
+// ✅ Find route and start navigation
+async function findRoute() {
+  navigator.geolocation.getCurrentPosition(async (pos) => {
+    userLat = pos.coords.latitude;
+    userLon = pos.coords.longitude;
+
+    let destination = document.getElementById("address").value;
+    if (!destination) { speak("Address type karo."); return; }
+
+    // 🔹 Get destination coordinates
+    let geoRes = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${destination}`);
+    let geoData = await geoRes.json();
+    if (geoData.length == 0) { speak("Location nahi mila."); return; }
+
+    let endLat = geoData[0].lat;
+    let endLon = geoData[0].lon;
+
+    speak(destination + " ke liye navigation start ho raha hai.");
+
+    // 🔹 Get directions from OpenRouteService
+    let res = await fetch(`https://api.openrouteservice.org/v2/directions/foot-walking?api_key=${API_KEY}&start=${userLon},${userLat}&end=${endLon},${endLat}`);
+    let data = await res.json();
+
+    // 🔹 Draw route on map
+    if (routeLine) map.removeLayer(routeLine);
+    let coords = data.features[0].geometry.coordinates.map(c => [c[1], c[0]]);
+    routeLine = L.polyline(coords, { color: 'blue', weight: 5 }).addTo(map);
+    map.fitBounds(routeLine.getBounds());
+
+    // 🔹 Save steps
+    steps = data.features[0].properties.segments[0].steps;
+    currentStepIndex = 0;
+
+    speak("Route mil gaya. Chalna shuru kijiye.");
+  });
+}
+
+// ✅ SIMULATION mode (desktop par test ke liye)
+let simIndex = 0;
+function simulateWalk() {
+  if (steps.length == 0) { alert("Pehle address dalke navigation start karo."); return; }
+  if (simIndex >= steps.length) { speak("Simulation complete."); return; }
+
+  let step = steps[simIndex];
+  speak("[Simulation] " + step.instruction);
+  simIndex++;
+  setTimeout(simulateWalk, 4000);
+}
+
+// ✅ Start system
+startCamera();
+loadObjectDetection();
+</script>
+</body>
+</html>
+
+
+
+
+
+
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Silent World - Assistive Web App</title>
+  <style>
+    body { font-family: Arial; text-align: center; background: #f0f0f0; }
+    video { width: 300px; border-radius: 10px; }
+    .buttons { display: flex; flex-wrap: wrap; justify-content: center; margin-top: 20px; }
+    button { margin: 10px; padding: 20px; font-size: 18px; border-radius: 10px; cursor: pointer; }
+    #avatar { margin-top: 20px; font-size: 50px; }
+  </style>
+</head>
+<body>
+  <h1>🤚 Silent World</h1>
+
+  <!-- 📷 CAMERA SECTION -->
+  <video id="camera" autoplay></video>
+  <p id="gestureText">Gesture: Detecting...</p>
+
+  <!-- 🎛 TAP2TALK BUTTONS -->
+  <div class="buttons">
+    <button onclick="speak('Mujhe paani chahiye')">💧 Paani</button>
+    <button onclick="speak('Mujhe khana chahiye')">🍛 Khana</button>
+    <button onclick="speak('Madad chahiye')">🚨 Madad</button>
+  </div>
+
+  <!-- 🧑‍🎤 SIMPLE AVATAR -->
+  <div id="avatar">🧑‍🎤</div>
+  <p id="avatarSpeech">Avatar: Waiting...</p>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+
+<script>
+/* 🎤 TEXT TO SPEECH */
+function speak(text) {
+    let synth = window.speechSynthesis;
+    let utter = new SpeechSynthesisUtterance(text);
+    synth.speak(utter);
+    document.getElementById("avatarSpeech").innerText = "Avatar says: " + text;
+}
+
+/* 📷 CAMERA ACCESS */
+const video = document.getElementById('camera');
+navigator.mediaDevices.getUserMedia({ video: true })
+  .then(stream => { video.srcObject = stream; });
+
+/* 🖐 SIMPLE GESTURE DETECTION (placeholder) */
+setInterval(() => {
+    // Future: integrate real gesture detection with MediaPipe Hands
+    // For demo: simulate random gesture
+    const gestures = ["Help", "Water", "Food", "None"];
+    let detected = gestures[Math.floor(Math.random() * gestures.length)];
+    document.getElementById('gestureText').innerText = "Gesture: " + detected;
+    if (detected !== "None") {
+        speak("Mujhe " + detected + " chahiye");
+    }
+}, 5000);
+</script>
+</body>
+</html>
